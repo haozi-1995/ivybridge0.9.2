@@ -1,0 +1,114 @@
+name: Build vodka-zh + ivybridge (0.9.2)
+
+# 目标：只用「纯净 v0.9.2 源码 + ivybridge 补丁 + 中文汉化补丁」编出一个 vodka.exe，
+# 用于替换官方 0.9.2 完整安装目录里的同名文件。launcher / shader-replace 全部沿用官方。
+#
+# 生效前提（不满足会构建失败）：
+#   1) 本仓库 main 分支就是纯净的 VODKA v0.9.2 源码树；
+#   2) 仓库根目录放有 vodka-v0.9.2-ivybridge.patch；
+#   3) 本工作流位于 .github/workflows/ 下。
+#
+# 触发：向 main 推送，或在 Actions 页面手动 Run workflow。
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-2022
+
+    env:
+      # ivybridge：去掉 AVX2 及更新指令，保留 AVX1/SSE4.2，供无 AVX2 的老 Intel 平台运行
+      RUSTFLAGS: "-C target-cpu=ivybridge"
+      # 嵌入官方 v0.9.2 构建标记，让官方/自编译 launcher 都把它认成同一构建（不弹 custom/dev 警告，DXR 设置修复可用）
+      VODKA_BUILD_ID: "91e3fde53d93-20261223170129"
+      # 中文汉化补丁（47 文件，含 NotoSansSC.ttf 二进制），指向 suckbus/vodka-zh 的 v0.9.2 补丁
+      ZH_PATCH_URL: "https://raw.githubusercontent.com/suckbus/vodka-zh/main/v0.9.2/vodka-zh-0.9.2.patch"
+
+    steps:
+      - name: Checkout 0.9.2 source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: 应用 ivybridge 补丁
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          git apply --binary --whitespace=nowarn ./vodka-v0.9.2-ivybridge.patch
+          Write-Host "ivybridge 补丁已应用。"
+
+      - name: 下载并应用中文汉化补丁
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          curl.exe -sSL -o zh.patch "$env:ZH_PATCH_URL"
+          if (-not (Test-Path zh.patch -PathType Leaf) -or (Get-Item zh.patch).Length -lt 100000) {
+            throw "中文补丁下载失败或过小：$env:ZH_PATCH_URL"
+          }
+          Write-Host ("zh.patch 大小 = " + (Get-Item zh.patch).Length + " 字节")
+          git apply --binary --whitespace=nowarn ./zh.patch
+          Write-Host "中文补丁已应用。"
+
+      - name: 校验两补丁均已生效
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ivy = Select-String -Path .\apps\larp\src\run.rs -Pattern "ivy_bridge" -SimpleMatch | Measure-Object
+          $jn = Select-String -Path .\crates\larp-overlay\src\text.rs -Pattern "画面" -SimpleMatch | Measure-Object
+          Write-Host ("run.rs 中 ivy_bridge 命中 = " + $ivy.Count)
+          Write-Host ("overlay text.rs 中中文命中 = " + $jn.Count)
+          if ($ivy.Count -lt 1) { throw "ivybridge 补丁似乎未生效" }
+          if ($jn.Count -lt 1) { throw "中文补丁似乎未生效" }
+          if (-not (Test-Path .\crates\larp-overlay\assets\NotoSansSC.ttf)) { throw "中文字体缺失" }
+
+      - name: 准备 Rust 工具链
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          rustup show
+          rustup show active-toolchain
+
+      - name: 定位 dxc.exe
+        shell: pwsh
+        run: |
+          $c = Get-ChildItem -ErrorAction SilentlyContinue `
+                "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\dxc.exe", `
+                "C:\Program Files\Windows Kits\10\bin\*\x64\dxc.exe" |
+                Sort-Object FullName -Descending | Select-Object -First 1
+          if ($null -eq $c) {
+            Write-Warning "dxc.exe 未找到；若构建报缺少 dxc 再补装 Windows SDK。"
+          } else {
+            "DXC=$($c.FullName)" | Out-File -Append $env:GITHUB_ENV
+            & $c.FullName --version
+          }
+
+      - name: 编译 vodka.exe（仅 -p larp）
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Write-Host "RUSTFLAGS=$env:RUSTFLAGS  VODKA_BUILD_ID=$env:VODKA_BUILD_ID  DXC=$($env:DXC)"
+          cargo build --release --locked -p larp --target x86_64-pc-windows-msvc
+
+      - name: 收集产物与校验值
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $out = "target/x86_64-pc-windows-msvc/release/vodka.exe"
+          if (-not (Test-Path $out)) { throw "未生成 vodka.exe" }
+          $len = (Get-Item $out).Length
+          $hash = (Get-FileHash $out -Algorithm SHA256).Hash
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item $out dist/vodka.exe
+          "SHA256  $hash  $len bytes" | Tee-Object -FilePath dist/SHA256-vodka-zh-ivybridge.txt
+          "构建标记  $env:VODKA_BUILD_ID" | Out-File -Append dist/SHA256-vodka-zh-ivybridge.txt
+          "编译目标  $env:RUSTFLAGS" | Out-File -Append dist/SHA256-vodka-zh-ivybridge.txt
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: vodka-zh-ivybridge-exe
+          path: dist/
+          if-no-files-found: error
