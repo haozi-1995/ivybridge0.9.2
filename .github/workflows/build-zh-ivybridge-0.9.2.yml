@@ -1,114 +1,166 @@
 name: Build vodka-zh + ivybridge (0.9.2)
 
-# 目标：只用「纯净 v0.9.2 源码 + ivybridge 补丁 + 中文汉化补丁」编出一个 vodka.exe，
-# 用于替换官方 0.9.2 完整安装目录里的同名文件。launcher / shader-replace 全部沿用官方。
+# 在纯净 v0.9.2 源码上叠加两个补丁，只用 `cargo build -p larp` 编出单个
+# vodka.exe：suckbus/vodka-zh 的覆盖层汉化（F9/F10/通知）+ ivybridge 运行时
+# 重写（无 AVX2 的老 CPU）。不调用官方发布脚本，不重算 SHADER_PACK_SHA256，
+# launcher 与 shader-replace 仍用官方 0.9.2 原文件。
 #
-# 生效前提（不满足会构建失败）：
-#   1) 本仓库 main 分支就是纯净的 VODKA v0.9.2 源码树；
-#   2) 仓库根目录放有 vodka-v0.9.2-ivybridge.patch；
-#   3) 本工作流位于 .github/workflows/ 下。
-#
-# 触发：向 main 推送，或在 Actions 页面手动 Run workflow。
+# 仓库根目录需放两个补丁文件：
+#   vodka-v0.9.2-ivybridge.patch
+#   vodka-zh-0.9.2.patch
 
 on:
   push:
-    branches: [ main ]
+    branches: [main]
+    paths:
+      - ".github/workflows/build-zh-ivybridge-0.9.2.yml"
+      - "vodka-v0.9.2-ivybridge.patch"
+      - "vodka-zh-0.9.2.patch"
   workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
 
 jobs:
   build:
+    name: Windows x64 (zh + ivybridge exe)
     runs-on: windows-2022
-
-    env:
-      # ivybridge：去掉 AVX2 及更新指令，保留 AVX1/SSE4.2，供无 AVX2 的老 Intel 平台运行
-      RUSTFLAGS: "-C target-cpu=ivybridge"
-      # 嵌入官方 v0.9.2 构建标记，让官方/自编译 launcher 都把它认成同一构建（不弹 custom/dev 警告，DXR 设置修复可用）
-      VODKA_BUILD_ID: "91e3fde53d93-20261223170129"
-      # 中文汉化补丁（47 文件，含 NotoSansSC.ttf 二进制），指向 suckbus/vodka-zh 的 v0.9.2 补丁
-      ZH_PATCH_URL: "https://raw.githubusercontent.com/suckbus/vodka-zh/main/v0.9.2/vodka-zh-0.9.2.patch"
+    timeout-minutes: 60
 
     steps:
-      - name: Checkout 0.9.2 source
+      - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Sanity check baseline is pristine v0.9.2
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not (Test-Path "Cargo.toml")) { throw "Cargo.toml not found: repository root must be the vodka v0.9.2 source tree." }
+          if (-not (Test-Path "vodka-v0.9.2-ivybridge.patch")) { throw "missing vodka-v0.9.2-ivybridge.patch at repo root" }
+          if (-not (Test-Path "vodka-zh-0.9.2.patch"))         { throw "missing vodka-zh-0.9.2.patch at repo root" }
+          $rootVer = (Select-String -Path "Cargo.toml" -Pattern '^\s*version\s*=\s*"([^"]+)"').Matches.Groups[1].Value
+          Write-Host "workspace version = $rootVer"
+          # 源码必须保持纯净、未提前打补丁；CPU 目标由本流程的 RUSTFLAGS 控制。
+          $brs = Get-Content "scripts\build-release.ps1" -Raw
+          if ($brs -notmatch "target-cpu=x86-64-v3") {
+            Write-Host "::warning::build-release.ps1 no longer contains the pristine x86-64-v3 line; baseline may already be patched. Continuing (we do not call this script)."
+          }
+
+      - name: Add MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@1.98.1
         with:
-          fetch-depth: 1
+          targets: x86_64-pc-windows-msvc
 
-      - name: 应用 ivybridge 补丁
+      - name: Cache cargo registry and git
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: larp-cargo-${{ runner.os }}-0.9.2-zh-ivy-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            larp-cargo-${{ runner.os }}-0.9.2-
+
+      - name: Apply ivybridge patch
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          git apply --binary --whitespace=nowarn ./vodka-v0.9.2-ivybridge.patch
-          Write-Host "ivybridge 补丁已应用。"
-
-      - name: 下载并应用中文汉化补丁
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          curl.exe -sSL -o zh.patch "$env:ZH_PATCH_URL"
-          if (-not (Test-Path zh.patch -PathType Leaf) -or (Get-Item zh.patch).Length -lt 100000) {
-            throw "中文补丁下载失败或过小：$env:ZH_PATCH_URL"
+          git apply --whitespace=nowarn --verbose "vodka-v0.9.2-ivybridge.patch"
+          Write-Host "ivybridge patch applied."
+          # 新增运行时重写器与 UD2 陷阱模块必须就位。
+          foreach ($f in @("apps\larp\src\ivy_bridge.rs","apps\larp\src\ivy_bridge_rewriter.rs","crates\larp-loader\src\ud2_traps.rs")) {
+            if (-not (Test-Path $f)) { throw "expected file missing after ivybridge patch: $f" }
           }
-          Write-Host ("zh.patch 大小 = " + (Get-Item zh.patch).Length + " 字节")
-          git apply --binary --whitespace=nowarn ./zh.patch
-          Write-Host "中文补丁已应用。"
 
-      - name: 校验两补丁均已生效
+      - name: Apply Chinese overlay patch (binary-safe, embeds NotoSansSC.ttf)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $ivy = Select-String -Path .\apps\larp\src\run.rs -Pattern "ivy_bridge" -SimpleMatch | Measure-Object
-          $jn = Select-String -Path .\crates\larp-overlay\src\text.rs -Pattern "画面" -SimpleMatch | Measure-Object
-          Write-Host ("run.rs 中 ivy_bridge 命中 = " + $ivy.Count)
-          Write-Host ("overlay text.rs 中中文命中 = " + $jn.Count)
-          if ($ivy.Count -lt 1) { throw "ivybridge 补丁似乎未生效" }
-          if ($jn.Count -lt 1) { throw "中文补丁似乎未生效" }
-          if (-not (Test-Path .\crates\larp-overlay\assets\NotoSansSC.ttf)) { throw "中文字体缺失" }
+          # --binary 兼容内嵌字体；两补丁仅 run.rs 相交且 hunk 间隔上百行。
+          git apply --binary --whitespace=nowarn --verbose "vodka-zh-0.9.2.patch"
+          Write-Host "Chinese overlay patch applied."
+          if (-not (Test-Path "crates\larp-overlay\assets\NotoSansSC.ttf")) {
+            throw "expected CJK font missing after zh patch: crates\larp-overlay\assets\NotoSansSC.ttf"
+          }
 
-      - name: 准备 Rust 工具链
+      - name: Show toolchain and locate dxc
+        shell: pwsh
+        run: |
+          rustc -V
+          cargo -V
+          $dxc = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\10.*\x64\dxc.exe" -ErrorAction SilentlyContinue |
+                 Sort-Object FullName | Select-Object -Last 1
+          if ($dxc) { Write-Host "DXC=$($dxc.FullName)"; "DXC=$($dxc.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append }
+          else     { Write-Host "::warning::dxc.exe not found; larp build may not need it (only invoked when shader-replace is built)." }
+
+      - name: Build vodka.exe (larp, ivybridge target, official 0.9.2 build id)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          rustup show
-          rustup show active-toolchain
+          # 关键三项：
+          #  RUSTFLAGS       -> 去 AVX2/FMA/BMI/LZCNT/MOVBE，编译为 ivybridge
+          #  VODKA_BUILD_ID  -> 官方 0.9.2 标记，启动器识别为配对构建
+          #  --locked        -> 用补丁更新后的 Cargo.lock（iced-x86 增加 encoder feature）
+          $env:RUSTFLAGS = "-C target-cpu=ivybridge"
+          $env:VODKA_BUILD_ID = "91e3fde53d93-20261223170129"
+          cargo build --release --locked -p larp --target x86_64-pc-windows-msvc 2>&1 | Tee-Object -FilePath build-larp.log
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+          $exe = "target\x86_64-pc-windows-msvc\release\vodka.exe"
+          if (-not (Test-Path $exe)) { throw "vodka.exe not found at $exe" }
+          Get-Item $exe | Format-List FullName,Length,LastWriteTime
 
-      - name: 定位 dxc.exe
+      - name: Verify ivybridge codegen (no forbidden instructions)
         shell: pwsh
         run: |
-          $c = Get-ChildItem -ErrorAction SilentlyContinue `
-                "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\dxc.exe", `
-                "C:\Program Files\Windows Kits\10\bin\*\x64\dxc.exe" |
-                Sort-Object FullName -Descending | Select-Object -First 1
-          if ($null -eq $c) {
-            Write-Warning "dxc.exe 未找到；若构建报缺少 dxc 再补装 Windows SDK。"
+          $ErrorActionPreference = "Continue"
+          $exe = "target\x86_64-pc-windows-msvc\release\vodka.exe"
+          $objdump = Get-Command llvm-objdump.exe -ErrorAction SilentlyContinue
+          if (-not $objdump) {
+            $cand = Get-ChildItem "C:\Program Files\LLVM\bin\llvm-objdump.exe","C:\ProgramData\chocolatey\lib\llvm\tools\llvm-*\bin\llvm-objdump.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($cand) { $objdump = Get-Item $cand.FullName }
+          }
+          if ($objdump) {
+            & $objdump.Source -d --no-show-raw-insn $exe > disasm.txt 2>$null
+            $hits = Select-String -Path disasm.txt -Pattern '\b(vfmadd|vfmsub|vfnmadd|vfnmsub|vgather|vpsllvq|lzcnt|movbe|bzhi|pdep|pext)\b'
+            if ($hits) {
+              Write-Host "::warning::found potentially forbidden mnemonics (may be data/string false positives):"
+              $hits | Select-Object -First 20 | ForEach-Object { Write-Host $_.Line }
+            } else {
+              Write-Host "OK: no AVX2/FMA/BMI/LZCNT/MOVBE mnemonics found in vodka.exe disassembly."
+            }
           } else {
-            "DXC=$($c.FullName)" | Out-File -Append $env:GITHUB_ENV
-            & $c.FullName --version
+            Write-Host "::warning::llvm-objdump unavailable, skipped static disassembly self-check."
           }
 
-      - name: 编译 vodka.exe（仅 -p larp）
+      - name: Stage artifact
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          Write-Host "RUSTFLAGS=$env:RUSTFLAGS  VODKA_BUILD_ID=$env:VODKA_BUILD_ID  DXC=$($env:DXC)"
-          cargo build --release --locked -p larp --target x86_64-pc-windows-msvc
+          $stage = "artifacts\vodka-zh-ivybridge-0.9.2"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target\x86_64-pc-windows-msvc\release\vodka.exe" "$stage\vodka.exe"
+          $hash = (Get-FileHash "$stage\vodka.exe" -Algorithm SHA256).Hash.ToLower()
+          "vodka.exe  $hash" | Out-File -FilePath "$stage\SHA256.txt" -Encoding ascii
+          "build id : 91e3fde53d93-20261223170129" | Out-File -FilePath "$stage\BUILD-ID.txt" -Encoding ascii
+          "target    : x86_64-pc-windows-msvc (RUSTFLAGS=-C target-cpu=ivybridge)" | Out-File -FilePath "$stage\BUILD-ID.txt" -Append -Encoding ascii
+          Copy-Item "build-larp.log" "$stage\build-larp.log" -ErrorAction SilentlyContinue
+          Write-Host "vodka.exe SHA256 = $hash"
 
-      - name: 收集产物与校验值
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $out = "target/x86_64-pc-windows-msvc/release/vodka.exe"
-          if (-not (Test-Path $out)) { throw "未生成 vodka.exe" }
-          $len = (Get-Item $out).Length
-          $hash = (Get-FileHash $out -Algorithm SHA256).Hash
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item $out dist/vodka.exe
-          "SHA256  $hash  $len bytes" | Tee-Object -FilePath dist/SHA256-vodka-zh-ivybridge.txt
-          "构建标记  $env:VODKA_BUILD_ID" | Out-File -Append dist/SHA256-vodka-zh-ivybridge.txt
-          "编译目标  $env:RUSTFLAGS" | Out-File -Append dist/SHA256-vodka-zh-ivybridge.txt
-
-      - name: 上传产物
+      - name: Upload vodka.exe artifact
         uses: actions/upload-artifact@v4
         with:
-          name: vodka-zh-ivybridge-exe
-          path: dist/
-          if-no-files-found: error
+          name: vodka-zh-ivybridge-0.9.2
+          path: artifacts/vodka-zh-ivybridge-0.9.2
+          retention-days: 30
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-larp-log
+          path: build-larp.log
+          if-no-files-found: ignore
