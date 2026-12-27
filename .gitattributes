@@ -1,0 +1,7 @@
+# 放到仓库根目录，文件名必须是 .gitattributes（开头有点）。
+# 强制补丁文件在仓库与检出时一律使用 LF，避免 Windows 的 autocrlf 把
+# vodka-zh 补丁里 GIT binary patch 的 base85 字体块转成 CRLF，导致
+# git apply 在二进制 hunk 处报 "git diff header lacks filename information"。
+*.patch text eol=lf
+vodka-v0.9.2-ivybridge.patch text eol=lf
+vodka-zh-0.9.2.patch text eol=lf

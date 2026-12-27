@@ -65,11 +65,29 @@ jobs:
           restore-keys: |
             larp-cargo-${{ runner.os }}-0.9.2-
 
+      - name: Normalize patch line endings (protect base85 font block from CRLF)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          # Windows runner 的 autocrlf 会把 .patch 检出成 CRLF，污染中文补丁里
+          # GIT binary patch 的 base85 字体数据，导致 git apply 在二进制 hunk 处
+          # 报 "git diff header lacks filename information"。这里强制回 LF。
+          foreach ($p in @("vodka-v0.9.2-ivybridge.patch","vodka-zh-0.9.2.patch")) {
+            $bytes = [System.IO.File]::ReadAllBytes($p)
+            $text  = [System.Text.Encoding]::UTF8.GetString($bytes)
+            $lf    = $text -replace "`r`n","`n"
+            [System.IO.File]::WriteAllText((Resolve-Path $p), $lf, (New-Object System.Text.UTF8Encoding($false)))
+            $cr = (Select-String -Path $p -Pattern "`r" -AllMatches | Measure-Object).Count
+            Write-Host "normalized $p (remaining CR lines = $cr)"
+            if ($cr -ne 0) { throw "failed to normalize CRLF in $p" }
+          }
+
       - name: Apply ivybridge patch
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           git apply --whitespace=nowarn --verbose "vodka-v0.9.2-ivybridge.patch"
+          if ($LASTEXITCODE -ne 0) { throw "git apply ivybridge patch failed" }
           Write-Host "ivybridge patch applied."
           # 新增运行时重写器与 UD2 陷阱模块必须就位。
           foreach ($f in @("apps\larp\src\ivy_bridge.rs","apps\larp\src\ivy_bridge_rewriter.rs","crates\larp-loader\src\ud2_traps.rs")) {
@@ -80,12 +98,16 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          # --binary 兼容内嵌字体；两补丁仅 run.rs 相交且 hunk 间隔上百行。
+          # --binary 解内嵌字体；两补丁仅 run.rs 相交且 hunk 间隔上百行。
           git apply --binary --whitespace=nowarn --verbose "vodka-zh-0.9.2.patch"
+          if ($LASTEXITCODE -ne 0) { throw "git apply zh patch failed" }
           Write-Host "Chinese overlay patch applied."
           if (-not (Test-Path "crates\larp-overlay\assets\NotoSansSC.ttf")) {
             throw "expected CJK font missing after zh patch: crates\larp-overlay\assets\NotoSansSC.ttf"
           }
+          $fontLen = (Get-Item "crates\larp-overlay\assets\NotoSansSC.ttf").Length
+          Write-Host "NotoSansSC.ttf extracted, size = $fontLen bytes"
+          if ($fontLen -lt 100000) { throw "CJK font looks truncated: $fontLen bytes" }
 
       - name: Show toolchain and locate dxc
         shell: pwsh
